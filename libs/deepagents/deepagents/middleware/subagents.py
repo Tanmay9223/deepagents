@@ -281,6 +281,15 @@ class TaskToolSchema(BaseModel):
 
     subagent_type: str = Field(description=("The type of subagent to use. Must be one of the available agent types listed in the tool description."))
 
+    fork: bool = Field(
+        default=False,
+        description=(
+            "If True, the subagent starts with the full conversation history so far "
+            "instead of just this description. Use when the subagent needs context "
+            "from earlier in the conversation that would be costly or lossy to restate. "
+            "Only available if the harness has enabled forking for this agent."
+        ),
+    )
 
 TASK_TOOL_DESCRIPTION = """Launch an ephemeral subagent to handle complex, multi-step independent tasks with isolated context windows.
 
@@ -297,6 +306,7 @@ When using the Task tool, you must specify a subagent_type parameter to select w
 5. Clearly tell the agent whether you expect it to create content, perform analysis, or just do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent
 6. If the agent description mentions that it should be used proactively, then you should try your best to use it without the user having to ask for it first. Use your judgement.
 7. When only the general-purpose agent is provided, you should use it for all tasks. It is great for isolating context and token usage, and completing specific, complex tasks, as it has all the same capabilities as the main agent.
+8. If the `fork` option is True, the subagent will receive the full conversation history prior to your task call, in addition to the task description. Use this when the context from the conversation is critical to the task and too large to summarize in the description.
 
 ### Example usage of the general-purpose agent:
 
@@ -534,6 +544,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
     *,
     private_state_keys: frozenset[str] = frozenset(),
     state_schema: type | None = None,
+    allow_fork: bool = False,
 ) -> BaseTool:
     """Create a task tool from subagent specs.
 
@@ -659,20 +670,28 @@ def _build_task_tool(  # noqa: C901, PLR0915
         subagent_type: str,
         description: str,
         runtime: ToolRuntime,
+        *,
+        fork: bool = False,
     ) -> tuple[Runnable, dict]:
         """Prepare state for invocation."""
         subagent = _select_subagent(subagent_type, runtime)
         # Create a new state dict to avoid mutating the original
         subagent_state = {k: v for k, v in runtime.state.items() if k not in _EXCLUDED_STATE_KEYS}
         subagent_state = {k: v for k, v in subagent_state.items() if k not in private_state_keys}
-        subagent_state["messages"] = [HumanMessage(content=description)]
+        if fork:
+            subagent_state["messages"] = [*runtime.state["messages"], HumanMessage(content=description)]
+        else:
+            subagent_state["messages"] = [HumanMessage(content=description)]
         return subagent, subagent_state
 
     def task(
         description: str,
         subagent_type: str,
         runtime: ToolRuntime,
+        fork: bool = False,
     ) -> str | Command:
+        if fork and not allow_fork:
+            return "The `fork` option is not allowed for this task. You must pass all context in the `description`."
         if subagent_type not in subagent_graphs:
             allowed_types = ", ".join([f"`{k}`" for k in subagent_graphs])
             return f"We cannot invoke subagent {subagent_type} because it does not exist, the only allowed types are {allowed_types}"
@@ -683,6 +702,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
             subagent_type,
             description,
             runtime,
+            fork=fork,
         )
         # The parent's callbacks, tags and configurable reach the subagent
         # automatically: langgraph's `ensure_config` seeds each run from the
@@ -700,7 +720,10 @@ def _build_task_tool(  # noqa: C901, PLR0915
         description: str,
         subagent_type: str,
         runtime: ToolRuntime,
+        fork: bool = False,
     ) -> str | Command:
+        if fork and not allow_fork:
+            return "The `fork` option is not allowed for this task. You must pass all context in the `description`."
         if subagent_type not in subagent_graphs:
             allowed_types = ", ".join([f"`{k}`" for k in subagent_graphs])
             return f"We cannot invoke subagent {subagent_type} because it does not exist, the only allowed types are {allowed_types}"
@@ -711,6 +734,7 @@ def _build_task_tool(  # noqa: C901, PLR0915
             subagent_type,
             description,
             runtime,
+            fork=fork,
         )
         # The parent's callbacks, tags and configurable reach the subagent
         # automatically: langgraph's `ensure_config` seeds each run from the
@@ -800,6 +824,7 @@ class SubAgentMiddleware(AgentMiddleware[Any, ContextT, ResponseT]):
         task_description: str | None = None,
         private_state_keys: frozenset[str] | None = None,
         state_schema: type | None = None,
+        allow_fork: bool = False,
     ) -> None:
         """Initialize the `SubAgentMiddleware`."""
         super().__init__()
@@ -821,6 +846,7 @@ class SubAgentMiddleware(AgentMiddleware[Any, ContextT, ResponseT]):
             task_description,
             private_state_keys=self._private_state_keys,
             state_schema=self._state_schema,
+            allow_fork=allow_fork,
         )
 
         # Build system prompt with available agents
